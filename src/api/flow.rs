@@ -1987,6 +1987,7 @@ fn sample_stage(
             start_ms,
             p.duration_sec,
             &fixed,
+            p.distance_m,
             v_floor,
             v_ceil,
         );

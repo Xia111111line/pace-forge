@@ -1769,6 +1769,7 @@ pub fn redistribute_body_samples(
     start_ms: i64,
     total_sec: i64,
     fixed: &[usize],
+    target_m: f64,
     v_floor: f64,
     v_ceil: f64,
 ) -> usize {
@@ -1789,10 +1790,8 @@ pub fn redistribute_body_samples(
                 if dt <= 0.0 {
                     return true;
                 }
-                let speed = geo::distance(
-                    (pair[0].lat, pair[0].lon),
-                    (pair[1].lat, pair[1].lon),
-                ) / dt;
+                let speed =
+                    geo::distance((pair[0].lat, pair[0].lon), (pair[1].lat, pair[1].lon)) / dt;
                 speed < v_floor || speed > v_ceil
             })
             .count()
@@ -1809,7 +1808,12 @@ pub fn redistribute_body_samples(
         arc.push(arc.last().copied().unwrap_or(0.0) + geo::distance(pair[0], pair[1]));
     }
     let mut anchors = vec![startup, pts.len() - 1];
-    anchors.extend(fixed.iter().copied().filter(|&i| i >= startup && i < pts.len()));
+    anchors.extend(
+        fixed
+            .iter()
+            .copied()
+            .filter(|&i| i >= startup && i < pts.len()),
+    );
     anchors.sort_unstable();
     anchors.dedup();
 
@@ -1829,19 +1833,71 @@ pub fn redistribute_body_samples(
         }
     }
     let before_len = arc[arc.len() - 1];
-    let after_len: f64 = candidate
-        .windows(2)
-        .map(|pair| geo::distance(
-            (pair[0].lat, pair[0].lon),
-            (pair[1].lat, pair[1].lon),
-        ))
-        .sum();
-    if before_len <= 0.0
-        || (after_len - before_len).abs() / before_len > 0.05
-        || bad_count(&candidate) >= before_bad
-    {
+    if before_len <= 0.0 || target_m <= 0.0 {
         return 0;
     }
+    // Full redistribution can cut corners in a sampled polyline. Try the strongest
+    // blend that clears both pace checks without pushing total distance outside
+    // the preview's 5% tolerance. Check the same body and bucket ratios as preflight.
+    let mut selected = None;
+    for alpha in [1.0, 0.875, 0.75, 0.625, 0.5, 0.375, 0.25] {
+        let mut trial = pts.to_vec();
+        for (point, smoothed) in trial.iter_mut().zip(&candidate) {
+            point.lat += (smoothed.lat - point.lat) * alpha;
+            point.lon += (smoothed.lon - point.lon) * alpha;
+        }
+        let trial_len: f64 = trial
+            .windows(2)
+            .map(|pair| geo::distance((pair[0].lat, pair[0].lon), (pair[1].lat, pair[1].lon)))
+            .sum();
+        if trial_len < target_m * 0.955
+            || trial_len > target_m * 1.05
+            || (trial_len - before_len).abs() / before_len > 0.05
+            || bad_count(&trial) >= before_bad
+        {
+            continue;
+        }
+        let mut body = 0usize;
+        let mut body_out = 0usize;
+        for pair in trial.windows(2) {
+            let dt = (pair[1].time_ms - pair[0].time_ms) as f64 / 1000.0;
+            if dt <= 0.0 {
+                continue;
+            }
+            let speed = geo::distance((pair[0].lat, pair[0].lon), (pair[1].lat, pair[1].lon)) / dt;
+            if speed < 1.0 {
+                continue;
+            }
+            body += 1;
+            if speed < v_floor || speed > v_ceil {
+                body_out += 1;
+            }
+        }
+        if body >= 20 && (body_out as f64 / body as f64) > 0.15 {
+            continue;
+        }
+        let coordinate_times: Vec<_> = trial.iter().map(|p| (p.lat, p.lon, p.time_ms)).collect();
+        let buckets = speed_buckets(&coordinate_times, start_ms, total_sec);
+        let active: Vec<_> = buckets.iter().filter(|b| b.distance > 0.0).collect();
+        if active.len() >= 6 {
+            let out = active
+                .iter()
+                .filter(|b| {
+                    let dt = (b.end_time - b.begin_time) as f64 / 1000.0;
+                    let speed = b.distance / dt;
+                    speed < v_floor || speed > v_ceil
+                })
+                .count();
+            if out as f64 / active.len() as f64 > 0.40 {
+                continue;
+            }
+        }
+        selected = Some(trial);
+        break;
+    }
+    let Some(candidate) = selected else {
+        return 0;
+    };
     let mut moved = 0;
     for (dst, src) in pts.iter_mut().zip(candidate) {
         if geo::distance((dst.lat, dst.lon), (src.lat, src.lon)) > 0.01 {
@@ -2105,11 +2161,9 @@ mod tests {
             });
         }
         let fixed = [50, 100, 150];
-        let originals: Vec<_> = fixed.iter().map(|&i| pts[i].clone()).collect();
-        let before_len = geo::path_length(
-            &pts.iter().map(|p| (p.lat, p.lon)).collect::<Vec<_>>(),
-        );
-        let moved = redistribute_body_samples(&mut pts, start, 900, &fixed, 1.66, 4.76);
+        let originals: Vec<_> = fixed.iter().map(|&i| pts[i]).collect();
+        let before_len = geo::path_length(&pts.iter().map(|p| (p.lat, p.lon)).collect::<Vec<_>>());
+        let moved = redistribute_body_samples(&mut pts, start, 900, &fixed, before_len, 1.66, 4.76);
         assert!(moved > 0);
         for (i, original) in fixed.iter().zip(originals) {
             assert_eq!(pts[*i].lat, original.lat);
@@ -2119,18 +2173,15 @@ mod tests {
         let times: Vec<i64> = pts.iter().map(|p| p.time_ms).collect();
         let startup = startup_point_count(&times, start, 900);
         for pair in pts.windows(2).skip(startup) {
-            let speed = geo::distance(
-                (pair[0].lat, pair[0].lon),
-                (pair[1].lat, pair[1].lon),
-            ) / 5.0;
+            let speed = geo::distance((pair[0].lat, pair[0].lon), (pair[1].lat, pair[1].lon)) / 5.0;
             assert!((1.66..=4.76).contains(&speed), "主体段速度 {speed:.2} 越界");
         }
-        let after_len = geo::path_length(
-            &pts.iter().map(|p| (p.lat, p.lon)).collect::<Vec<_>>(),
-        );
+        let after_len = geo::path_length(&pts.iter().map(|p| (p.lat, p.lon)).collect::<Vec<_>>());
         assert!((after_len - before_len).abs() < 0.1);
         let buckets = speed_buckets(
-            &pts.iter().map(|p| (p.lat, p.lon, p.time_ms)).collect::<Vec<_>>(),
+            &pts.iter()
+                .map(|p| (p.lat, p.lon, p.time_ms))
+                .collect::<Vec<_>>(),
             start,
             900,
         );
