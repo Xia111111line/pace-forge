@@ -912,32 +912,41 @@ pub fn route_along_fence(
         )));
     }
 
-    // 圈数：想跑够里程，但不要超过 3 圈（再多就明显是机器绕圈了）
-    let laps = (want_m / one_lap).ceil().clamp(1.0, 3.0);
-    let mut points: Vec<(f64, f64)> = Vec::new();
+    // 圆角和时间采样会裁掉一部分弯道长度，先留 12% 余量。
+    // 每圈保持同向，并显式补上末点到首点的闭合边；反向折返会在
+    // round_corners 中被抹平，2 km 路线曾因此只剩约 1.25 km。
+    let route_target = want_m * 1.12;
+    let laps = (route_target / one_lap).ceil().clamp(1.0, 64.0) as usize;
+    let mut points: Vec<(f64, f64)> = vec![ring[0]];
     let mut acc = 0.0;
-    for lap in 0..laps as usize {
-        let mut step = ring.clone();
-        // 偶数圈反向走，避免和上一圈完全重合
-        if lap % 2 == 1 {
-            step.reverse();
-        }
-        // 第一圈也要按目标截断——不然跑 1500m 的目标会走满整圈 3300m
-        let skip = usize::from(!points.is_empty());
-        for &p in step.iter().skip(skip) {
-            if acc >= want_m {
+    for _ in 0..laps {
+        for &next in ring.iter().skip(1).chain(std::iter::once(&ring[0])) {
+            let last = points.last().copied().unwrap_or(ring[0]);
+            let segment = distance(last, next);
+            if segment <= 0.0 {
+                continue;
+            }
+            if acc + segment >= route_target {
+                let t = (route_target - acc) / segment;
+                points.push((
+                    last.0 + (next.0 - last.0) * t,
+                    last.1 + (next.1 - last.1) * t,
+                ));
+                acc = route_target;
                 break;
             }
-            if let Some(&last) = points.last() {
-                acc += distance(last, p);
-            }
-            points.push(p);
+            acc += segment;
+            points.push(next);
         }
-        if acc >= want_m {
+        if acc >= route_target {
             break;
         }
     }
-
+    if acc + 1.0 < route_target {
+        return Err(ErrorKind::fence(format!(
+            "围栏周长不足，最多 {laps} 圈只规划出 {acc:.0}m"
+        )));
+    }
     // 打卡点：环形路径上找最近的顶点插进去
     if !must.is_empty() {
         for &m in must {
@@ -961,7 +970,7 @@ pub fn route_along_fence(
     Ok(FenceRoute {
         points,
         length_m,
-        lines: laps as usize,
+        lines: laps,
     })
 }
 
@@ -1765,6 +1774,29 @@ mod tests {
         }
     }
 
+    #[test]
+    fn perimeter_fallback_keeps_two_km_without_checkpoints() {
+        let (lat0, lon0) = (30.55, 120.03);
+        let mlat = m_per_deg_lat(lat0);
+        let mlng = m_per_deg_lng(lat0);
+        let at = |north: f64, east: f64| (lat0 + north / mlat, lon0 + east / mlng);
+        let fence = vec![
+            at(0.0, 0.0),
+            at(0.0, 340.0),
+            at(280.0, 340.0),
+            at(280.0, 0.0),
+        ];
+        let route = route_along_fence(&fence, 2000.0, 25.0, &[]).unwrap();
+        let rounded = round_corners(&route.points, 20.0, 6);
+        let wandered = add_wander(&rounded, 6.0, 120.0, 42);
+        let (sampled, _) = resample_with_checkpoints_in_order(&wandered, 5.0, &[], 15.0);
+        let length = path_len(&sampled);
+        assert!(
+            length >= 1900.0,
+            "perimeter fallback shrank to {length:.0} m"
+        );
+        assert!(length <= 2200.0, "perimeter fallback grew to {length:.0} m");
+    }
     #[test]
     fn geometric_fallback_keeps_two_km_after_rounding_and_resampling() {
         let (lat0, lon0) = (30.55, 120.03);
