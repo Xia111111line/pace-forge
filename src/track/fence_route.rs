@@ -1159,8 +1159,9 @@ pub fn route_through_in_order(
     let mut guard = 0;
     // 总长一旦超过目标的 3 倍就停，防止补里程循环失控
     let hard_cap = want_m * 3.0 + 1000.0;
-    // 补到「目标 - 容差」就收工。服务端只看点位顺序和最低里程，差 300 m 照收。
-    let stop_at = (want_m - super::geo::length_tolerance(want_m)).max(want_m * 0.7);
+    // 下游的圆角、等时采样和点位吸附会缩短折线。几何兜底先留出
+    // 约 21% 的路径余量，最终预演里程再按实际采样点核对。
+    let stop_at = want_m * 1.21;
     let lap_pts = points.clone();
     let lap_len = path_len(&lap_pts);
     if lap_len >= 20.0 {
@@ -1764,6 +1765,42 @@ mod tests {
         }
     }
 
+    #[test]
+    fn geometric_fallback_keeps_two_km_after_rounding_and_resampling() {
+        let (lat0, lon0) = (30.55, 120.03);
+        let mlat = m_per_deg_lat(lat0);
+        let mlng = m_per_deg_lng(lat0);
+        let at = |north: f64, east: f64| (lat0 + north / mlat, lon0 + east / mlng);
+        let fence = vec![
+            at(0.0, 0.0),
+            at(0.0, 400.0),
+            at(400.0, 400.0),
+            at(400.0, 0.0),
+        ];
+        let must = vec![
+            at(150.0, 170.0),
+            at(250.0, 210.0),
+            at(270.0, 145.0),
+            at(170.0, 130.0),
+            at(130.0, 220.0),
+        ];
+        let route = route_through_in_order(&fence, 2000.0, &must, 42).unwrap();
+        let rounded = round_corners(&route.points, 20.0, 6);
+        let wandered = add_wander(&rounded, 6.0, 120.0, 42);
+        let (sampled, _) = resample_with_checkpoints_in_order(&wandered, 5.0, &must, 15.0);
+        let length = path_len(&sampled);
+        assert!(
+            length >= 1900.0,
+            "geometric fallback shrank to {length:.0} m"
+        );
+        for checkpoint in must {
+            let nearest = sampled
+                .iter()
+                .map(|&point| distance(point, checkpoint))
+                .fold(f64::INFINITY, f64::min);
+            assert!(nearest < 0.5, "checkpoint miss: {nearest:.2} m");
+        }
+    }
     #[test]
     fn narrow_fence_is_rejected() {
         let lat0 = 31.23;
