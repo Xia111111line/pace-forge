@@ -23,7 +23,7 @@
 
 use crate::error::{Error, ErrorKind};
 use crate::web::dto::run::PlanForm;
-use crate::web::http::{json_err, json_err_kind, json_ok};
+use crate::web::http::{json_err, json_err_kind, json_ok, respond_json};
 use crate::web::state::{Shared, lock_state};
 use serde_json::{Value, json};
 
@@ -649,6 +649,11 @@ pub(crate) fn handle_run(
         } else {
             crate::api::flow::StadiumOrder::Service
         },
+        cheat_flag_action: if f.ignore_cheat_flag_once() {
+            crate::api::flow::CheatFlagAction::IgnoreOnce
+        } else {
+            crate::api::flow::CheatFlagAction::Block
+        },
         prefer_roads: f.prefer_roads(),
         ..Default::default()
     };
@@ -697,7 +702,18 @@ pub(crate) fn handle_run(
                 }),
             )
         }
-        Err(e) => json_err(request, &format!("{e}\n---\n{}", logs.borrow().join("\n"))),
+        Err(e) => {
+            let detail = format!("{e}\n---\n{}", logs.borrow().join("\n"));
+            if matches!(e, ErrorKind::CheatFlag(_)) {
+                respond_json(
+                    request,
+                    e.http_status(),
+                    json!({"ok": false, "error": detail, "kind": e.kind_name()}),
+                )
+            } else {
+                json_err(request, &detail)
+            }
+        }
     }
 }
 

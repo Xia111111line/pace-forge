@@ -44,6 +44,9 @@ pub enum ErrorKind {
     /// 本地构造/环境失败(系统时间异常、密钥缺失、不支持的方法)。
     #[error("本地请求构造失败：{0}")]
     Client(String),
+    /// 历史违规名单拦截；允许本次请求显式确认后继续。
+    #[error("{0}")]
+    CheatFlag(String),
     /// 本地文件系统。
     #[error("本地文件读写失败：{0}")]
     Storage(#[from] std::io::Error),
@@ -114,6 +117,7 @@ impl ErrorKind {
             Self::RateLimit(_) => 429,
             Self::Protocol { .. } | Self::Network(_) | Self::Json(_) => 502,
             Self::Fence(_) => 400,
+            Self::CheatFlag(_) => 409,
             Self::Client(_) | Self::Storage(_) => 500,
         }
     }
@@ -126,7 +130,8 @@ impl ErrorKind {
             | ErrorKind::Network(m)
             | ErrorKind::RateLimit(m)
             | ErrorKind::Fence(m)
-            | ErrorKind::Client(m) => m.clone(),
+            | ErrorKind::Client(m)
+            | ErrorKind::CheatFlag(m) => m.clone(),
             ErrorKind::Protocol { msg, .. } => msg.clone(),
             other => other.to_string(),
         }
@@ -142,6 +147,7 @@ impl ErrorKind {
             Self::RateLimit(_) => "rate_limit",
             Self::Fence(_) => "fence",
             Self::Client(_) => "client",
+            Self::CheatFlag(_) => "cheat_flag",
             Self::Storage(_) => "storage",
             Self::Json(_) => "json",
         }
@@ -207,6 +213,7 @@ mod tests {
         assert_eq!(ErrorKind::Network("x".into()).http_status(), 502);
         assert_eq!(ErrorKind::Fence("x".into()).http_status(), 400);
         assert_eq!(ErrorKind::Client("x".into()).http_status(), 500);
+        assert_eq!(ErrorKind::CheatFlag("x".into()).http_status(), 409);
         assert_eq!(
             ErrorKind::Storage(std::io::Error::other("x")).http_status(),
             500
@@ -226,6 +233,7 @@ mod tests {
             ErrorKind::RateLimit("x".into()).kind_name(),
             ErrorKind::Fence("x".into()).kind_name(),
             ErrorKind::Client("x".into()).kind_name(),
+            ErrorKind::CheatFlag("x".into()).kind_name(),
             ErrorKind::Storage(std::io::Error::other("x")).kind_name(),
             ErrorKind::Json(serde_json::from_str::<Value>("{").unwrap_err()).kind_name(),
         ];
@@ -238,6 +246,7 @@ mod tests {
                 "rate_limit",
                 "fence",
                 "client",
+                "cheat_flag",
                 "storage",
                 "json"
             ]

@@ -65,6 +65,9 @@ pub(crate) struct PlanForm {
     /// 调用方要求核对当前登录账号；空串当没填。
     #[serde(deserialize_with = "super::opt_string")]
     pub(crate) expect_uid: Option<String>,
+    /// 仅对本次提交忽略历史违规名单拦截。
+    #[serde(deserialize_with = "super::opt_bool")]
+    pub(crate) ignore_cheat_flag_once: Option<bool>,
 }
 
 impl PlanForm {
@@ -157,6 +160,11 @@ impl PlanForm {
     /// 要求核对的账号；空串当没要求。
     pub(crate) fn expect_uid(&self) -> Option<&str> {
         self.expect_uid.as_deref().filter(|v| !v.is_empty())
+    }
+
+    /// 只有显式 JSON true 才放行一次历史名单检查。
+    pub(crate) fn ignore_cheat_flag_once(&self) -> bool {
+        self.ignore_cheat_flag_once.unwrap_or(false)
     }
 }
 

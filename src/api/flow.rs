@@ -97,6 +97,16 @@ pub enum StadiumOrder {
     /// 按点位在场地周围的空间环序。
     Spatial,
 }
+
+/// 本次提交遇到历史违规名单时的处理方式。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum CheatFlagAction {
+    /// 默认阻止提交。
+    #[default]
+    Block,
+    /// 仅本次忽略历史名单检查。
+    IgnoreOnce,
+}
 /// 一次跑步的参数。
 #[derive(Debug, Clone)]
 pub struct RunParams {
@@ -152,6 +162,8 @@ pub struct RunParams {
     pub prefer_stadium: bool,
     /// 显式按操场的空间环序经过点位；不强制服务端下发的数组序。
     pub stadium_order: StadiumOrder,
+    /// 本次提交显式忽略历史违规名单；冻结、自检及重复提交检查仍照常执行。
+    pub cheat_flag_action: CheatFlagAction,
     /// 海拔区间 `(最低, 最高)`，米。`None` 用默认 42±21m。
     pub alt_range: Option<(f64, f64)>,
     /// 自由跑 / 户外跑：不拉围栏、不拉打卡点，轨迹绕锚点自由生成，
@@ -979,6 +991,7 @@ impl Default for RunParams {
             alt_range: None,
             prefer_stadium: false,
             stadium_order: StadiumOrder::Service,
+            cheat_flag_action: CheatFlagAction::Block,
             free_run: false,
         }
     }
@@ -3029,17 +3042,21 @@ pub fn run_full(
         match crate::api::cheat::query(client, 1, &mut |l| log(l)) {
             Ok(rep) => match rep.status() {
                 Status::Flagged => {
-                    if crate::config::global().run.ignore_cheat_flag {
-                        // 名单里的记录是**过去**留下的（旧轨迹的毛病）。新轨迹
-                        // 修好之后本来值得再试一条 —— 但「提交成功」不等于
-                        // 「没被标记」，所以这个开关必须显式开，而且留日志。
+                    if p.cheat_flag_action == CheatFlagAction::IgnoreOnce
+                        || crate::config::global().run.ignore_cheat_flag
+                    {
+                        let source = if p.cheat_flag_action == CheatFlagAction::IgnoreOnce {
+                            "本次请求显式确认仍然提交"
+                        } else {
+                            "已设 run.ignore_cheat_flag"
+                        };
                         log(&format!(
-                            "! [cheat] 账号在服务端违规名单里（{}），但已设 run.ignore_cheat_flag，继续提交",
+                            "! [cheat] 账号在服务端违规名单里（{}），{source}；其他检查照常执行",
                             rep.summary()
                         ));
                     } else {
-                        return Err(ErrorKind::client(format!(
-                            "服务端已把当前账号标记为违规（{}）：先处理，别继续提交。\n    核对：App「我的 → 跑步记录」里看哪几条被标；名单和「冻结」是两回事，没冻结也会被这条拦住。\n    确认名单里是旧轨迹、且现在的轨迹形状已经改好，才显式打开 run.ignore_cheat_flag（PACE_IGNORE_CHEAT_FLAG=1）再试一条。详见 [cheat] 那几行",
+                        return Err(ErrorKind::CheatFlag(format!(
+                            "服务端已把当前账号标记为违规（{}）：先核对 App 中被标记的记录。\n    若确认是旧记录，可在网页点「仍然提交」只放行本次的历史名单检查；冻结期、当前轨迹自检与重复提交检查仍会阻止提交。\n    CLI 可显式设置 PACE_IGNORE_CHEAT_FLAG=1。详见 [cheat] 日志",
                             rep.summary()
                         )));
                     }

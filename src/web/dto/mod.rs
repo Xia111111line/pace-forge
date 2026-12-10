@@ -182,6 +182,13 @@ mod tests {
     }
 
     #[test]
+    fn cheat_flag_override_requires_explicit_boolean() {
+        assert!(!PlanForm::parse(&json!({})).ignore_cheat_flag_once());
+        assert!(!PlanForm::parse(&json!({"ignoreCheatFlagOnce": "true"})).ignore_cheat_flag_once());
+        assert!(PlanForm::parse(&json!({"ignoreCheatFlagOnce": true})).ignore_cheat_flag_once());
+    }
+
+    #[test]
     fn spatial_stadium_mode_is_explicit() {
         let spatial = PlanForm::parse(&json!({ "mode": "stadium_spatial" }));
         assert!(spatial.prefer_stadium());

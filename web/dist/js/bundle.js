@@ -390,6 +390,55 @@ $('semBtn').onclick = async () => {
 ;
 /* 真跑生成、账号管理、起点时间。加载顺序约束见 js/core.js 头注释。 */
 /* ---------- 真跑 ---------- */
+function showRunResult(r) {
+  $('planOut').innerHTML = `
+    <div class="msg ok" style="font-size:15px;font-weight:600">
+      ${r.submitted ? '✓ 提交成功' : '未提交'}</div>
+    <div class="kv"><span>记录 id</span><b>${esc(r.recordId ?? '—')}</b></div>
+    <div class="kv"><span>里程</span><b>${r.distance} m</b></div>
+    <div class="kv"><span>步数</span><b>${r.steps}</b></div>
+    <div class="kv"><span>步频</span><b>${(r.cadence||0).toFixed(1)} 步/分</b></div>
+    <div class="kv"><span>明细 key</span><b>${r.obsKeys || 0} 个已上传</b></div>
+    ${r.logs && r.logs.length ? `<details style="margin-top:8px"><summary style="cursor:pointer;color:var(--dim)">流程日志</summary><pre class="mono" style="font-size:11px;max-height:240px;overflow:auto;white-space:pre-wrap">${esc(r.logs.join('\n'))}</pre></details>` : ''}`;
+  loadRecords();
+}
+
+function showRunError(e, retryPayload) {
+  const canRetry = e.kind === 'cheat_flag' && !!retryPayload;
+  $('planOut').innerHTML = `
+    <div class="msg err">${canRetry ? '因历史违规名单拦截，尚未提交' : '提交失败'}</div>
+    <pre class="mono" style="font-size:11px;white-space:pre-wrap;max-height:300px;overflow:auto">${esc(e.message)}</pre>
+    ${canRetry ? `<div class="msg warn">只放行本次历史违规名单检查；冻结期、当前轨迹自检和重复提交检查仍会生效。重试会重新生成轨迹。</div>
+    <button class="ghost" id="runIgnoreCheatOnce">仍然提交本次</button>` : ''}`;
+  if (canRetry) {
+    const retryBtn = $('runIgnoreCheatOnce');
+    retryBtn.onclick = async () => {
+      if (!confirm('确认重新生成轨迹并尝试提交？本次仅忽略历史违规名单拦截；其他检查仍会执行，服务端是否计入有效成绩无法保证。')) return;
+      await sendRunRequest({ ...retryPayload, ignoreCheatFlagOnce: true }, false, retryBtn);
+    };
+  }
+}
+
+async function sendRunRequest(payload, allowCheatRetry, triggerBtn) {
+  const mainBtn = $('runBtn');
+  busy(mainBtn, true);
+  if (triggerBtn !== mainBtn) busy(triggerBtn, true);
+  setOut('提交中，别关页面…');
+  try {
+    const r = await api('/api/run', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload)
+    });
+    showRunResult(r);
+  } catch (e) {
+    showRunError(e, allowCheatRetry ? payload : null);
+  } finally {
+    busy(mainBtn, false);
+    if (triggerBtn !== mainBtn) busy(triggerBtn, false);
+  }
+}
+
 $('runBtn').onclick = async () => {
   const dist = parseFloat($('rDist').value);
   const dur = readDur(dist);
@@ -398,58 +447,35 @@ $('runBtn').onclick = async () => {
   const modeName = {1: '记分跑', 4: '户外跑'}[mode] || '记分跑';
   let st = null;
   try { st = await resolveStartAt(); } catch (e) { if (e.message !== '已取消') setOut(e.message, true); return; }
+  let account;
+  try { account = await api('/api/accounts'); } catch (e) { setOut(e.message, true); return; }
+  if (!account.current) return setOut('请先选择已登录的账号', true);
   const when = st ? `${st.startText} ~ ${st.stopText}` : '现在开始';
   const spatialCaution = $('rMode').value === 'stadium_spatial'
     ? '\n空间顺序可能与点位编号顺序不同，记录可能无效。'
     : '';
   if (!confirm(`确认提交 ${modeName}：${dist} km / ${dur} 分钟？\n时间：${when}${spatialCaution}\n\n提交后 10 分钟内不能再跑。`)) return;
 
-  const btn = $('runBtn');
-  busy(btn, true);
-  setOut('提交中，别关页面…');
-  try {
-    const r = await api('/api/run', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        distance: dist, duration: dur,
-        // 户外跑（自由跑）走 runMode=2 策略（无时段限制）；记分跑 runMode=1。
-        runMode: mode === 1 ? 1 : 2,
-        // 跑法选什么就发什么：1 记分跑 / 4 户外跑（自由跑，实测同一类）。
-        sportType: mode,
-        mode: $('rMode').value,
-        lane: parseInt($('rLane').value, 10) || 1,
-        preferRoads: !$('rNoRoads').checked,
-        ...altBody(),
-        startAtMs: (st ? st.startMs : undefined),
-        ...locBody(),
-        ...endBody(),
-        // 手绘模式把坐标带上；后端按 WGS84 解析并转 BD-09
-        customPath: $('rMode').value === 'draw'
-          ? (() => {
-              const m = useDrawing();
-              return m && m.length >= 2 ? m : undefined;
-            })()
-          : undefined
-      })
-    });
-    setOut('');
-    $('planOut').innerHTML = `
-      <div class="msg ok" style="font-size:15px;font-weight:600">
-        ${r.submitted ? '✓ 提交成功' : '未提交'}</div>
-      <div class="kv"><span>记录 id</span><b>${esc(r.recordId ?? '—')}</b></div>
-      <div class="kv"><span>里程</span><b>${r.distance} m</b></div>
-      <div class="kv"><span>步数</span><b>${r.steps}</b></div>
-      <div class="kv"><span>步频</span><b>${(r.cadence||0).toFixed(1)} 步/分</b></div>
-      <div class="kv"><span>明细 key</span><b>${r.obsKeys || 0} 个已上传</b></div>
-      ${r.logs && r.logs.length ? `<details style="margin-top:8px"><summary style="cursor:pointer;color:var(--dim)">流程日志</summary><pre class="mono" style="font-size:11px;max-height:240px;overflow:auto;white-space:pre-wrap">${esc(r.logs.join('\n'))}</pre></details>` : ''}`;
-    loadRecords();
-  } catch (e) {
-    setOut(e.message, true);
-    $('planOut').innerHTML = `<div class="msg err">提交失败</div><pre class="mono" style="font-size:11px;white-space:pre-wrap;max-height:300px;overflow:auto">${esc(e.message)}</pre>`;
-  } finally {
-    busy(btn, false);
-  }
+  const payload = {
+    distance: dist, duration: dur,
+    runMode: mode === 1 ? 1 : 2,
+    sportType: mode,
+    mode: $('rMode').value,
+    lane: parseInt($('rLane').value, 10) || 1,
+    preferRoads: !$('rNoRoads').checked,
+    ...altBody(),
+    startAtMs: (st ? st.startMs : undefined),
+    expectUid: account.current,
+    ...locBody(),
+    ...endBody(),
+    customPath: $('rMode').value === 'draw'
+      ? (() => {
+          const m = useDrawing();
+          return m && m.length >= 2 ? m : undefined;
+        })()
+      : undefined
+  };
+  await sendRunRequest(payload, true, $('runBtn'));
 };
 
 function setOut(t, err) {
